@@ -7,9 +7,11 @@ interface WebGLShaderCanvasProps {
   calmMode: boolean;
   mode: 'hero' | 'material';
   className?: string;
+  onXrayChange?: (active: boolean) => void;
 }
 
-const TRAIL_CAPACITY = 16;
+const TRAIL_CAPACITY = 24;
+const CLICK_WAVE_CAPACITY = 6;
 
 // Three.js GLSL3 automatically injects `#version 300 es`, `precision highp float;`,
 // and standard ShaderMaterial attributes (`position`, `uv`) + matrices.
@@ -26,8 +28,11 @@ const FRAGMENT_SHADER = `
 uniform float uTime;
 uniform vec2 uResolution;
 uniform vec2 uMouse;
+uniform vec2 uMouseVel;
 uniform float uMouseEnergy;
 uniform vec4 uTrail[${TRAIL_CAPACITY}];
+uniform vec4 uClickWaves[${CLICK_WAVE_CAPACITY}];
+uniform float uXray;
 uniform float uViscosity;
 uniform float uContourDensity;
 uniform float uFlowSpeed;
@@ -70,51 +75,86 @@ float snoise(vec2 v) {
   return 130.0 * dot(m, g);
 }
 
-float fieldValue(vec2 p, float t, float aspect) {
+vec2 computeField(vec2 p, float t, float aspect) {
   vec2 q = vec2(p.x * aspect, p.y);
-  float warpA = snoise(q * 1.45 + vec2(t * 0.14, -t * 0.11));
-  float warpB = snoise(q * 2.65 + vec2(-t * 0.09, t * 0.16) + warpA * 0.55);
 
-  float trailRipple = 0.0;
+  // Smooth Gaussian pointer advection & viscous trail wake
+  vec2 mouseDelta = vec2((p.x - uMouse.x) * aspect, p.y - uMouse.y);
+  float mouseDistSq = dot(mouseDelta, mouseDelta);
+  float pointerInfluence = exp(-mouseDistSq * 9.5);
+  vec2 advect = -uMouseVel * pointerInfluence * 0.16;
+
+  float trailSwell = 0.0;
   for (int i = 0; i < ${TRAIL_CAPACITY}; i++) {
     vec4 node = uTrail[i];
     float age = max(0.0, uTime - node.w);
     float vel = node.z;
-    if (vel > 0.001 && age < 2.8) {
+    if (vel > 0.001 && age < 3.4) {
       vec2 d = vec2((p.x - node.x) * aspect, p.y - node.y);
-      float dist = length(d);
-      float decay = exp(-age * (1.1 + uViscosity * 1.4)) * exp(-dist * 4.5);
-      float wave = sin(dist * 26.0 - age * 7.5);
-      trailRipple += wave * decay * vel * 0.42;
+      float distSq = dot(d, d);
+      float dist = sqrt(distSq);
+      float onset = smoothstep(0.0, 0.18, age);
+      float decay = onset * exp(-age * (0.9 + uViscosity * 0.9)) * exp(-distSq * 6.8);
+      float swell = cos(dist * 10.5 - age * 3.8) * 0.55 + 0.45;
+      trailSwell += swell * decay * vel * 0.24;
+      advect += d * (decay * vel * 0.12);
     }
   }
 
-  vec2 mouseDelta = vec2((p.x - uMouse.x) * aspect, p.y - uMouse.y);
-  float mouseDist = length(mouseDelta);
-  float pointerPull = exp(-mouseDist * 3.8) * (0.14 + uMouseEnergy * 0.25);
+  // Click-originated propagating circular ripples
+  float clickRipple = 0.0;
+  float waveCrest = 0.0;
+  for (int i = 0; i < ${CLICK_WAVE_CAPACITY}; i++) {
+    vec4 cw = uClickWaves[i];
+    float age = max(0.0, uTime - cw.z);
+    float strength = cw.w;
+    if (strength > 0.001 && age < 4.5) {
+      vec2 d = vec2((p.x - cw.x) * aspect, p.y - cw.y);
+      float dist = length(d);
+      float radius = age * 0.62;
+      float ringDist = dist - radius;
+      float onset = smoothstep(0.0, 0.06, age);
+      float env = onset * exp(-age * 0.72) * exp(-(ringDist * ringDist) * 18.0);
+      float osc = cos(ringDist * 26.0);
+      clickRipple += osc * env * strength * 0.46;
+      waveCrest += max(0.0, osc) * env * strength;
+      if (dist > 0.0005) {
+        advect += (d / dist) * (osc * env * strength * 0.045);
+      }
+    }
+  }
 
-  return warpA * 0.55 + warpB * 0.35 + trailRipple + pointerPull;
+  vec2 flowed = q + advect;
+  float warpA = snoise(flowed * 1.35 + vec2(t * 0.12, -t * 0.09));
+  float warpB = snoise(flowed * 2.4 + vec2(-t * 0.08, t * 0.13) + warpA * 0.52);
+
+  float pointerPull = pointerInfluence * (0.12 + uMouseEnergy * 0.22);
+  float val = warpA * 0.55 + warpB * 0.35 + trailSwell + clickRipple + pointerPull;
+
+  return vec2(val, clamp(waveCrest, 0.0, 1.5));
 }
 
 void main() {
   float aspect = uResolution.x / max(uResolution.y, 1.0);
   float t = uTime * uFlowSpeed;
 
-  float fCenter = fieldValue(vUv, t, aspect);
-  float fShift  = fieldValue(vUv + vec2(uChromaticShift, -uChromaticShift * 0.6), t, aspect);
+  vec2 centerData = computeField(vUv, t, aspect);
+  float fCenter = centerData.x;
+  float waveCrest = centerData.y;
+  float fShift  = computeField(vUv + vec2(uChromaticShift, -uChromaticShift * 0.6), t, aspect).x;
 
-  // Crisp GLSL3 fwidth iso-contours
+  // Crisp GLSL3 fwidth iso-contours with silky edge anti-aliasing
   float scaled = fCenter * uContourDensity;
   float contourDist = abs(fract(scaled - 0.5) - 0.5) / max(fwidth(scaled), 0.0001);
-  float contourLine = 1.0 - smoothstep(0.0, 1.35, contourDist);
+  float contourLine = 1.0 - smoothstep(0.0, 1.55, contourDist);
 
   // Secondary major index contour every 4th band
   float majorScaled = fCenter * (uContourDensity * 0.25);
   float majorDist = abs(fract(majorScaled - 0.5) - 0.5) / max(fwidth(majorScaled), 0.0001);
-  float majorLine = 1.0 - smoothstep(0.0, 1.6, majorDist);
+  float majorLine = 1.0 - smoothstep(0.0, 1.8, majorDist);
 
-  // Chromatic accent edge along high-velocity disturbances
-  float energyDiff = clamp(abs(fCenter - fShift) * 6.5, 0.0, 1.0);
+  // Chromatic accent edge along high-velocity disturbances & expanding ripples
+  float energyDiff = clamp(abs(fCenter - fShift) * 6.5 + waveCrest * 0.9, 0.0, 1.0);
 
   // Subtle architectural grid reference lines
   vec2 gridUv = vec2(vUv.x * aspect, vUv.y) * 6.0;
@@ -127,13 +167,39 @@ void main() {
   vec3 contourInk = vec3(0.86, 0.85, 0.82);
   vec3 orangeAccent = vec3(0.902, 0.231, 0.122); // #E63B1F
 
-  vec3 col = baseCol;
-  col = mix(col, vec3(0.18, 0.18, 0.2), gridLine * 0.16);
-  col = mix(col, contourInk, contourLine * 0.34);
-  col = mix(col, vec3(0.97, 0.965, 0.95), majorLine * 0.58);
+  vec3 standardCol = baseCol;
+  standardCol = mix(standardCol, vec3(0.18, 0.18, 0.2), gridLine * 0.16);
+  standardCol = mix(standardCol, contourInk, contourLine * 0.34);
+  standardCol = mix(standardCol, vec3(0.97, 0.965, 0.95), majorLine * 0.58);
 
-  float accentMask = clamp(majorLine * energyDiff * 1.45 * uAccentMix, 0.0, 1.0);
-  col = mix(col, orangeAccent, accentMask);
+  float accentMask = clamp((majorLine * energyDiff * 1.45 + waveCrest * 0.35) * uAccentMix, 0.0, 1.0);
+  standardCol = mix(standardCol, orangeAccent, accentMask);
+
+  // Architectural X-Ray Vision Pass: radiographic attenuation, inner sub-strata & CAD grid
+  float gradSlope = length(vec2(dFdx(fCenter), dFdy(fCenter))) * 48.0;
+  float xrayDensity = clamp(gradSlope, 0.0, 1.0);
+
+  float innerScaled = fShift * (uContourDensity * 1.75);
+  float innerDist = abs(fract(innerScaled - 0.5) - 0.5) / max(fwidth(innerScaled), 0.0001);
+  float innerLine = 1.0 - smoothstep(0.0, 1.45, innerDist);
+
+  vec2 subGridUv = vec2(vUv.x * aspect, vUv.y) * 18.0;
+  vec2 subGridCell = abs(fract(subGridUv - 0.5) - 0.5) / max(fwidth(subGridUv), 0.0001);
+  float subGridLine = 1.0 - min(min(subGridCell.x, subGridCell.y), 1.0);
+
+  vec3 xrayVoid = vec3(0.025, 0.032, 0.044);
+  vec3 xrayBone = vec3(0.94, 0.95, 0.96);
+  vec3 xrayCool = vec3(0.56, 0.66, 0.78);
+
+  vec3 xrayCol = mix(xrayVoid, vec3(0.11, 0.145, 0.19), xrayDensity * 0.85);
+  xrayCol = mix(xrayCol, xrayCool, subGridLine * 0.18);
+  xrayCol = mix(xrayCol, xrayBone, gridLine * 0.38);
+  xrayCol = mix(xrayCol, xrayCool, innerLine * 0.42);
+  xrayCol = mix(xrayCol, xrayBone, contourLine * 0.78);
+  xrayCol = mix(xrayCol, vec3(1.0), majorLine * 0.92);
+  xrayCol = mix(xrayCol, orangeAccent, clamp(waveCrest * 0.7 + majorLine * xrayDensity * 0.45, 0.0, 1.0));
+
+  vec3 col = mix(standardCol, xrayCol, uXray);
 
   // Vignette framing
   float vig = smoothstep(1.25, 0.25, length((vUv - 0.5) * vec2(1.0, 0.85)));
@@ -169,10 +235,13 @@ export default function WebGLShaderCanvas({
   calmMode,
   mode,
   className = '',
+  onXrayChange,
 }: WebGLShaderCanvasProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const presetRef = useRef(preset);
   presetRef.current = preset;
+  const onXrayChangeRef = useRef(onXrayChange);
+  onXrayChangeRef.current = onXrayChange;
 
   const [fallbackActive, setFallbackActive] = useState(false);
 
@@ -215,6 +284,7 @@ export default function WebGLShaderCanvas({
     canvas.style.height = '100%';
     canvas.style.display = 'block';
     canvas.style.touchAction = 'pan-y';
+    canvas.style.cursor = 'crosshair';
     container.appendChild(canvas);
 
     const scene = new THREE.Scene();
@@ -227,13 +297,22 @@ export default function WebGLShaderCanvas({
     );
     let trailHead = 0;
 
+    const clickWavesBuffer: THREE.Vector4[] = Array.from(
+      { length: CLICK_WAVE_CAPACITY },
+      () => new THREE.Vector4(0.5, 0.5, -10, 0)
+    );
+    let clickWaveHead = 0;
+
     const initialUniforms = presetRef.current.shaderUniforms;
     const uniforms = {
       uTime: { value: 0 },
       uResolution: { value: new THREE.Vector2(width * currentDpr, height * currentDpr) },
       uMouse: { value: new THREE.Vector2(0.52, 0.48) },
+      uMouseVel: { value: new THREE.Vector2(0, 0) },
       uMouseEnergy: { value: 0 },
       uTrail: { value: trailBuffer },
+      uClickWaves: { value: clickWavesBuffer },
+      uXray: { value: 0 },
       uViscosity: { value: initialUniforms.viscosity },
       uContourDensity: { value: initialUniforms.contourDensity },
       uFlowSpeed: { value: initialUniforms.flowSpeed },
@@ -260,9 +339,12 @@ export default function WebGLShaderCanvas({
 
     // Pointer & damping state (zero GC in loop)
     const targetMouse = new THREE.Vector2(0.52, 0.48);
-    const prevMouse = new THREE.Vector2(0.52, 0.48);
+    const prevDampedMouse = new THREE.Vector2(0.52, 0.48);
+    const targetVel = new THREE.Vector2(0, 0);
     let targetEnergy = 0;
     let lastTrailStamp = 0;
+    let xrayTarget = 0;
+    let lastDownPointerType = 'mouse';
 
     // Lifecycle & adaptive DPR state
     let disposed = false;
@@ -290,39 +372,56 @@ export default function WebGLShaderCanvas({
     const resizeObserver = new ResizeObserver(updateSize);
     resizeObserver.observe(container);
 
+    const handlePointerEnter = (e: PointerEvent) => {
+      const rect = canvas.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return;
+      const nx = THREE.MathUtils.clamp((e.clientX - rect.left) / rect.width, 0, 1);
+      const ny = THREE.MathUtils.clamp(1 - (e.clientY - rect.top) / rect.height, 0, 1);
+      targetMouse.set(nx, ny);
+      uniforms.uMouse.value.set(nx, ny);
+      prevDampedMouse.set(nx, ny);
+    };
+
     const handlePointerMove = (e: PointerEvent) => {
       const rect = canvas.getBoundingClientRect();
       if (rect.width <= 0 || rect.height <= 0) return;
       const nx = THREE.MathUtils.clamp((e.clientX - rect.left) / rect.width, 0, 1);
       const ny = THREE.MathUtils.clamp(1 - (e.clientY - rect.top) / rect.height, 0, 1);
-
-      const dx = nx - prevMouse.x;
-      const dy = ny - prevMouse.y;
-      const speed = Math.min(Math.hypot(dx, dy) * 24, 1.5);
-      prevMouse.set(nx, ny);
       targetMouse.set(nx, ny);
-      targetEnergy = Math.min(targetEnergy + speed * 0.45, 1.2);
+    };
 
-      if (elapsedSimTime - lastTrailStamp > 0.032 && speed > 0.025) {
-        trailBuffer[trailHead].set(nx, ny, speed, elapsedSimTime);
-        trailHead = (trailHead + 1) % TRAIL_CAPACITY;
-        lastTrailStamp = elapsedSimTime;
-      }
+    const triggerClickRippleAndXray = (nx: number, ny: number) => {
+      targetMouse.set(nx, ny);
+      targetEnergy = 1.2;
+      clickWavesBuffer[clickWaveHead].set(nx, ny, elapsedSimTime, 1.15);
+      clickWaveHead = (clickWaveHead + 1) % CLICK_WAVE_CAPACITY;
+      xrayTarget = xrayTarget > 0.5 ? 0 : 1;
+      onXrayChangeRef.current?.(xrayTarget > 0.5);
     };
 
     const handlePointerDown = (e: PointerEvent) => {
+      lastDownPointerType = e.pointerType;
+      if (e.pointerType === 'touch') return;
       const rect = canvas.getBoundingClientRect();
       if (rect.width <= 0 || rect.height <= 0) return;
       const nx = THREE.MathUtils.clamp((e.clientX - rect.left) / rect.width, 0, 1);
       const ny = THREE.MathUtils.clamp(1 - (e.clientY - rect.top) / rect.height, 0, 1);
-      targetMouse.set(nx, ny);
-      targetEnergy = 1.25;
-      trailBuffer[trailHead].set(nx, ny, 1.35, elapsedSimTime);
-      trailHead = (trailHead + 1) % TRAIL_CAPACITY;
+      triggerClickRippleAndXray(nx, ny);
     };
 
+    const handleCanvasClick = (e: MouseEvent) => {
+      if (lastDownPointerType !== 'touch') return;
+      const rect = canvas.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return;
+      const nx = THREE.MathUtils.clamp((e.clientX - rect.left) / rect.width, 0, 1);
+      const ny = THREE.MathUtils.clamp(1 - (e.clientY - rect.top) / rect.height, 0, 1);
+      triggerClickRippleAndXray(nx, ny);
+    };
+
+    canvas.addEventListener('pointerenter', handlePointerEnter, { passive: true });
     canvas.addEventListener('pointermove', handlePointerMove, { passive: true });
     canvas.addEventListener('pointerdown', handlePointerDown, { passive: true });
+    canvas.addEventListener('click', handleCanvasClick, { passive: true });
 
     const handleContextLost = (e: Event) => {
       e.preventDefault();
@@ -398,20 +497,45 @@ export default function WebGLShaderCanvas({
       const dt = Math.min(rawDtMs / 1000, 0.05);
       elapsedSimTime += dt;
 
-      // Smoothly damp pointer + material preset uniforms
+      // Smoothly damp pointer + compute viscous velocity from damped motion
       const pUniforms = presetRef.current.shaderUniforms;
       const dampRate = 6.5;
 
       uniforms.uTime.value = elapsedSimTime;
-      uniforms.uMouse.value.x = THREE.MathUtils.damp(uniforms.uMouse.value.x, targetMouse.x, 9, dt);
-      uniforms.uMouse.value.y = THREE.MathUtils.damp(uniforms.uMouse.value.y, targetMouse.y, 9, dt);
-      targetEnergy = THREE.MathUtils.damp(targetEnergy, 0, 3.2, dt);
+      uniforms.uMouse.value.x = THREE.MathUtils.damp(uniforms.uMouse.value.x, targetMouse.x, 12, dt);
+      uniforms.uMouse.value.y = THREE.MathUtils.damp(uniforms.uMouse.value.y, targetMouse.y, 12, dt);
+
+      const safeDt = Math.max(dt, 0.004);
+      const vx = THREE.MathUtils.clamp((uniforms.uMouse.value.x - prevDampedMouse.x) / safeDt, -2.5, 2.5);
+      const vy = THREE.MathUtils.clamp((uniforms.uMouse.value.y - prevDampedMouse.y) / safeDt, -2.5, 2.5);
+      prevDampedMouse.copy(uniforms.uMouse.value);
+
+      targetVel.set(vx, vy);
+      uniforms.uMouseVel.value.x = THREE.MathUtils.damp(uniforms.uMouseVel.value.x, targetVel.x, 8, dt);
+      uniforms.uMouseVel.value.y = THREE.MathUtils.damp(uniforms.uMouseVel.value.y, targetVel.y, 8, dt);
+
+      const speed = Math.min(Math.hypot(vx, vy) * 0.45, 1.15);
+      targetEnergy = Math.min(Math.max(THREE.MathUtils.damp(targetEnergy, 0, 2.6, dt), speed), 1.15);
       uniforms.uMouseEnergy.value = THREE.MathUtils.damp(
         uniforms.uMouseEnergy.value,
         targetEnergy,
-        8,
+        7,
         dt
       );
+
+      // Stamp smoothly along the damped cursor path every ~22ms
+      if (elapsedSimTime - lastTrailStamp > 0.022 && speed > 0.02) {
+        trailBuffer[trailHead].set(
+          uniforms.uMouse.value.x,
+          uniforms.uMouse.value.y,
+          speed,
+          elapsedSimTime
+        );
+        trailHead = (trailHead + 1) % TRAIL_CAPACITY;
+        lastTrailStamp = elapsedSimTime;
+      }
+
+      uniforms.uXray.value = THREE.MathUtils.damp(uniforms.uXray.value, xrayTarget, 5.5, dt);
 
       uniforms.uViscosity.value = THREE.MathUtils.damp(
         uniforms.uViscosity.value,
@@ -508,8 +632,10 @@ export default function WebGLShaderCanvas({
       intersectionObserver.disconnect();
       resizeObserver.disconnect();
       document.removeEventListener('visibilitychange', handleVisibilityChange);
+      canvas.removeEventListener('pointerenter', handlePointerEnter);
       canvas.removeEventListener('pointermove', handlePointerMove);
       canvas.removeEventListener('pointerdown', handlePointerDown);
+      canvas.removeEventListener('click', handleCanvasClick);
       canvas.removeEventListener('webglcontextlost', handleContextLost);
       canvas.removeEventListener('webglcontextrestored', handleContextRestored);
 

@@ -57,6 +57,7 @@ export default function App() {
   const [commissionOpen, setCommissionOpen] = useState(false);
   const [commissionTypology, setCommissionTypology] = useState<ProjectTypology>('kinetic');
   const [commissionRefProject, setCommissionRefProject] = useState<string | undefined>(undefined);
+  const [heroXray, setHeroXray] = useState(false);
 
   useEffect(() => {
     const mq = window.matchMedia('(prefers-reduced-motion: reduce)');
@@ -181,13 +182,13 @@ export default function App() {
 
             {/* Right WebGL Fluid Contour Viewport */}
             <div className="lg:col-span-7 relative bg-[#0B0B0C] min-h-[360px] sm:min-h-[440px] lg:min-h-[560px] flex flex-col">
-              <div
-                className="relative flex-1 w-full h-full"
-                data-magnetic
-                data-magnetic-scale="2.1"
-                data-magnetic-label="Disturb"
-              >
-                <WebGLShaderCanvas preset={activePreset} calmMode={calmMode} mode="hero" />
+              <div className="relative flex-1 w-full h-full">
+                <WebGLShaderCanvas
+                  preset={activePreset}
+                  calmMode={calmMode}
+                  mode="hero"
+                  onXrayChange={setHeroXray}
+                />
               </div>
 
               {/* Solid surface readout strip (zero backdrop-filter over WebGL) */}
@@ -196,6 +197,13 @@ export default function App() {
                 <span>
                   Field Response <span aria-hidden="true">·</span>{' '}
                   <strong className="font-medium text-[#F7F6F2]">{activePreset.name}</strong>
+                  {heroXray && (
+                    <>
+                      {' '}
+                      <span aria-hidden="true">·</span>{' '}
+                      <span className="text-[#E63B1F]">X-Ray</span>
+                    </>
+                  )}
                 </span>
               </div>
             </div>
@@ -494,12 +502,7 @@ export default function App() {
 
               {/* Synchronized Live WebGL Shader Preview Viewport */}
               <div className="lg:col-span-7 flex flex-col bg-[#0B0B0C]">
-                <div
-                  className="relative flex-1 min-h-[300px] sm:min-h-[360px]"
-                  data-magnetic
-                  data-magnetic-scale="2.0"
-                  data-magnetic-label="Test"
-                >
+                <div className="relative flex-1 min-h-[300px] sm:min-h-[360px]">
                   <WebGLShaderCanvas preset={activePreset} calmMode={calmMode} mode="material" />
                 </div>
 
