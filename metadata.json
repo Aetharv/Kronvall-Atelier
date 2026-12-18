@@ -1,0 +1,6 @@
+{
+  "name": "Kronvall Atelier",
+  "description": "Kinetic architecture and spatial design atelier in Zurich and Kyoto featuring real-time WebGL fluid contour studies and architectural monographs.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
